@@ -1,0 +1,40 @@
+[project]
+name = "librispeech-speaker-id"
+version = "0.1.0"
+description = "ECAPA-TDNN and x-vector speaker embeddings (dilated conv blocks with squeeze-excitation, multi-layer feature aggregation, attentive statistics pooling, AAM-softmax - all written by hand) trained from scratch on LibriSpeech"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26.0",
+  "pyarrow>=14.0.0",
+  "torch==2.11.0",
+]
+# No speaker-recognition library (no speechbrain, no kaldi, no sidekit, no
+# pyannote) and no audio I/O or DSP library either (no torchaudio, no
+# librosa, no soundfile, no scipy): the log-mel filterbank (copied in by hand
+# from training/rvq-audio-codec - the pipelines never import each other's
+# code), the dilated-conv blocks, the squeeze-excitation attention, the
+# Res2Net multi-scale split, the attentive statistics pooling, the
+# AAM-softmax head, the speed-perturbation resampler, the EER/minDCF
+# metrics and both PNG writers are all written out by hand. torch supplies
+# tensor ops, autograd, conv/STFT primitives and GPU execution - the same
+# role it plays in every other pipeline in this repo.
+#
+# pyarrow is here for one reason: LibriSpeech ships as parquet whose `audio`
+# column holds raw FLAC bytes. Parquet is a *container* format, the same
+# category as the stdlib `pickle` the CIFAR pipelines parse - and
+# fine-tuning/qwen25-3b-lora already depends on pyarrow for the same reason.
+# FLAC is the part that is genuinely not hand-written: see the README's
+# "Why ffmpeg" note.
+
+[tool.uv]
+package = false
+
+# Pin torch to the CUDA 12.8 build. Without this, `uv sync` resolves the
+# CPU-only wheel from PyPI and GPU training silently stops working.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

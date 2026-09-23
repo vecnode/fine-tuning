@@ -9,6 +9,7 @@ From-scratch / non-LoRA training pipelines (see the root README and
 - [fashion-mnist-dcgan](./fashion-mnist-dcgan/) — DCGAN from scratch (torch, hand-written conv nets + label smoothing) on Fashion-MNIST
 - [flow-matching-mnist](./flow-matching-mnist/) — flow matching / rectified flow from scratch (torch, hand-written UNet + ODE sampler) on MNIST
 - [imdb-sentiment-cnn](./imdb-sentiment-cnn/) — Text CNN from scratch (torch, random embeddings) on the Large Movie Review Dataset
+- [librispeech-speaker-id](./librispeech-speaker-id/) — ECAPA-TDNN and x-vector speaker embeddings from scratch (torch, hand-written dilated conv blocks + squeeze-excitation + Res2Net + attentive statistics pooling + AAM-softmax, judged by open-set EER) on LibriSpeech
 - [mae-cifar100](./mae-cifar100/) — Masked Autoencoder from scratch (torch, vit-cifar10's hand-written patch-embed/block encoder + mask token + lightweight decoder, judged by a hand-written linear probe) on CIFAR-100
 - [mnist-kmeans](./mnist-kmeans/) — k-means from scratch (raw numpy) on MNIST
 - [mnist-vae](./mnist-vae/) — VAE from scratch (torch) on MNIST

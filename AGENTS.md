@@ -50,8 +50,8 @@ constraint, not something to patch around silently.
   etc. are ignored everywhere, not per-project). Only code, configs,
   `.python-version`, `uv.lock`, and README stubs in those drop-zone folders
   are versioned. Datasets are downloaded/pointed-to locally, never checked
-  in. Likewise: one root `AGENTS.md`/`CLAUDE.md` pair for the whole repo,
-  not one per pipeline folder.
+  in. Likewise: one root `AGENTS.md` for the whole repo, not one per
+  pipeline folder.
 - **`fine-tuning/vicuna-7b-lora/` builds its JSONL from CNN/DailyMail only**
   (`build_vicuna7b_dataset.py --cnn-dailymail-dir`, required) — the earlier
   dual-source mode that also read pre-training's image-linked OCR/SUMMARIES
@@ -380,6 +380,70 @@ constraint, not something to patch around silently.
   `flow-matching-mnist`. The ~0.17-0.19 loss floor is the irreducible
   conditional variance of the velocity target, not a defect.
 
+- **`training/librispeech-speaker-id/`** trains speaker embeddings
+  **from scratch** on LibriSpeech - an **ECAPA-TDNN**
+  ([Desplanques et al. 2020](https://arxiv.org/abs/2005.07143)) by default
+  with the **x-vector / TDNN** it superseded
+  ([Snyder et al. 2018](https://arxiv.org/abs/1705.02364)) as
+  `--arch xvector`. The repo's **first discriminative audio pipeline**
+  (every other audio pipeline reconstructs a waveform; this maps audio to a
+  label) and its **first metric-learning objective** (everything else is
+  cross-entropy or MSE; this learns a space where cosine distance is the
+  quantity of interest). Hand-written philosophy like the rest of
+  `training/`: the dilated conv blocks, squeeze-excitation, the Res2Net
+  channel split, attentive statistics pooling, the AAM-softmax head, the
+  speed-perturbation resampler, the EER/minDCF metrics and both plot
+  renderers are plain `torch.nn`/numpy - no
+  `speechbrain`/`kaldi`/`sidekit`/`pyannote`, no
+  `torchaudio`/`librosa`/`soundfile`/`scipy`, no `DataLoader`. The log-mel
+  filterbank is **copied in by hand from `training/rvq-audio-codec`** and
+  works at 16 kHz unchanged because it takes `sample_rate` as an argument -
+  don't copy that pipeline's 22,050-based band edges across with it.
+  ~2,939,616 params at `--arch ecapa` defaults, 2,589,140 at
+  `--arch xvector` (same `--channels 256` width; `--channels 512` is
+  4,454,868 and no longer a like-for-like A/B). Measured 30-epoch runs:
+  7.0 min ECAPA / 5.3 min x-vector, and **the A/B inverted the expected
+  answer** - x-vector won the val EER that selects the checkpoint (0.0095 vs
+  0.0162) but lost the held-out-speaker EER that matters (0.0989 vs 0.0725).
+  It fits the training speakers tighter and transfers worse. Don't report
+  the in-training number as the result, and don't collapse the split.
+  Things not to silently undo:
+  - **The index split is three-way, not a boolean**: 0 = train, 1 = val
+    (held-out *utterances* of seen speakers, closed-set), 2 = unseen
+    (held-out *speakers*, open-set). LibriSpeech is partitioned by speaker
+    and `train.clean.100`'s 251 speakers have **zero** overlap with
+    `test.clean`/`dev.clean` (40 each, disjoint - verified), so a 251-way
+    classifier cannot be evaluated on test-clean at all. Collapsing the
+    split to a boolean silently makes one of the two numbers meaningless.
+  - **The headline metric is the open-set EER on split 2**, not the
+    closed-set accuracy on split 1 - that split also selected the
+    checkpoint, so it is mildly optimistic and `eval_metrics.txt` says so.
+  - **AAM-softmax is what makes the embedding a metric**; a plain softmax
+    head can score well on 251-way identification while producing useless
+    embeddings. Don't swap it for cross-entropy to "simplify".
+  - **The head runs in fp32 outside the bf16 autocast** - its
+    sqrt/where/one_hot path is not autocast-safe and it is ~5k params.
+  - **Evaluation crops are centred and deterministic** (`rng=None` in
+    `sample_batch`), not random; a random eval crop makes the val EER jitter
+    more than the training signal.
+  - **Speed perturbation is augmentation, not dataset resampling** - it
+    never touches the val/unseen paths, and LibriSpeech is used at its
+    native 16 kHz.
+  - **`ffmpeg` is a hard dependency of the builder** (FLAC's Rice-coded,
+    bit-serial residuals make a pure-Python decoder over 57 GB impossible,
+    not merely slow; precedent is `pre-training/exec_1.bat` -> `poppler`),
+    and **`pyarrow` reads the parquet container** (same category as the
+    stdlib `pickle` the CIFAR builders parse). The decode is batched through
+    ffmpeg's concat demuxer and sliced by FLAC STREAMINFO sample counts,
+    asserted against ffmpeg's byte count - don't drop that check.
+  - **The builder verifies each split against its canonical LibriSpeech
+    size** (28,539 for train.clean.100) like `build_ljspeech_dataset.py`'s
+    13,100-wav check. Don't relax it.
+  - **No pretrained speaker-verification score** - same rule that keeps FID
+    out of `flow-matching-mnist` and ViSQOL out of `rvq-audio-codec`.
+  It is the warm-up rung for a planned CTC-ASR pipeline (same builder, same
+  memmap contract, same front-end), and its natural join with
+  `rvq-audio-codec` is speaker-conditioned codec training.
 - **Cross-folder references use full relative paths from repo root**, e.g.
   `fine-tuning/vicuna-7b-lora/README.md` reaches a sibling pipeline via
   `../../<stage>/<pipeline>/`. When moving, renaming or removing a pipeline

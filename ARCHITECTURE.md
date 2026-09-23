@@ -30,9 +30,9 @@ resolution would fight.
 
 Repo-wide hygiene is intentionally centralized rather than per-folder: **one**
 `.gitignore` at the root (unanchored patterns match every project's drop-zone
-folders at any depth), and **one** `AGENTS.md`/`CLAUDE.md` pair at the root
-covering conventions for the whole repo. No subfolder should have its own
-copy of any of these.
+folders at any depth), and **one** `AGENTS.md` at the root covering
+conventions for the whole repo. No subfolder should have its own copy of any
+of these.
 
 ### Why `.python-version` matters here
 
@@ -206,7 +206,7 @@ folder independently deployable.
 ## Stage 4 — `training/`
 
 From-scratch / non-LoRA training of other models, as distinct from
-adapting an existing checkpoint (`fine-tuning/`). Eleven pipelines so far,
+adapting an existing checkpoint (`fine-tuning/`). Twelve pipelines so far,
 each an independent `uv` project and each writing out by hand whatever the
 usual library would hide.
 
@@ -529,6 +529,116 @@ memorization, the same direction `flow-matching-mnist` measured. The
 random given `(x_t, t, y)`) — judge the sample grids, not the loss.
 
 
+[`training/librispeech-speaker-id/`](training/librispeech-speaker-id/README.md)
+is the repo's **first discriminative audio pipeline** — every other audio
+work here reconstructs a waveform; this one maps audio to a label — and its
+**first metric-learning objective**: every trainer in `training/` before it
+is cross-entropy classification or MSE reconstruction, while this one learns
+a *space* in which cosine distance between two 192-d vectors is the quantity
+of interest. An **ECAPA-TDNN**
+([Desplanques et al., Odyssey 2020](https://arxiv.org/abs/2005.07143)) —
+with the **x-vector / TDNN** it superseded
+([Snyder et al., ICASSP 2018](https://arxiv.org/abs/1705.02364)) available
+as `--arch xvector` for a controlled A/B — trained **from scratch** on
+LibriSpeech.
+
+Hand-written like the rest of `training/`: the dilated conv blocks, the
+squeeze-excitation channel attention, the Res2Net multi-scale channel split,
+the attentive statistics pooling, the AAM-softmax head, the
+speed-perturbation resampler, the EER/minDCF metrics and both plot renderers
+are all plain `torch.nn`/numpy — no `speechbrain`/`kaldi`/`sidekit`/
+`pyannote`, no `torchaudio`/`librosa`/`soundfile`/`scipy`, no `DataLoader`
+(numpy-permutation batching over utterance indices, one crop each). The
+log-mel filterbank is **copied in by hand from
+`training/rvq-audio-codec`** (pipelines never import each other's code) and
+works at 16 kHz unchanged because it takes `sample_rate` as an argument.
+
+**~2,939,616 params** (`--arch ecapa --channels 256 --mfa-dim 1536
+--emb-dim 192`, the AAM head's 44,352 more are discarded at inference);
+`--arch xvector` is **2,589,140** at the same `--channels 256` width, or
+**4,454,868** at `--channels 512` (the literal TDNN width, and no longer a
+like-for-like A/B). Both are trivial for 24 GB — the constraint is data and
+time, not memory. Cost is linear in frames because there is no attention
+over time and nothing recurrent, which is the whole reason a speaker encoder
+trains in minutes where a Conformer-CTC on the same corpus needs 6–19 h per
+epoch. Measured: **30 epochs in 7.0 min (ECAPA) / 5.3 min (x-vector)** on
+train.clean.100, and **open-set EER 0.0725 / 0.0989** on 20 held-out
+speakers.
+
+**The A/B's result is the finding, and it inverted the expected answer.** On
+the val EER that selects the checkpoint, x-vector won (0.0095 vs 0.0162) and
+trained faster; on the held-out-speaker EER, ECAPA won (0.0725 vs 0.0989) —
+x-vector was fitting the 231 training speakers more tightly and transferring
+worse. A pipeline that selected and reported on the in-training split alone
+would have concluded the 2020 architecture is not worth its cost. This is
+the three-way split paying for itself, measured rather than asserted, and it
+implies the best-checkpoint criterion here is the wrong signal (it should be
+held-out *speakers*, not held-out utterances of seen ones). Don't "simplify"
+the split back to a boolean.
+
+Things not to silently undo:
+
+- **The index carries a three-way split, not a boolean: 0 = train, 1 = val
+  (held-out *utterances* of seen speakers), 2 = unseen (held-out
+  *speakers*).** Two different questions need two different held-out sets.
+  LibriSpeech is partitioned by speaker and `train.clean.100`'s 251 speakers
+  have **zero** overlap with `test.clean`/`dev.clean` (40 speakers each,
+  themselves disjoint — verified, not assumed), so a 251-way classifier
+  *cannot* be evaluated on test-clean: the held-out set has to come from
+  inside the training split. Collapsing this to one boolean silently makes
+  one of the two numbers meaningless.
+- **The headline metric is the open-set EER on split 2, not the closed-set
+  accuracy on split 1.** The accuracy split also selected the checkpoint, so
+  it is mildly optimistic; `eval_metrics.txt` says so in the file itself.
+  Don't promote the accuracy to the headline number.
+- **AAM-softmax (`--margin 0.2 --aam-scale 30`) is what makes the embedding
+  a metric.** A plain softmax head can score well on 251-way identification
+  while producing embeddings that are useless for anyone outside those 251
+  people, because nothing constrains the geometry. Don't swap it for plain
+  cross-entropy to "simplify".
+- **The head runs in fp32, outside the bf16 autocast.** Its
+  `sqrt`/`where`/`one_hot` path is not autocast-safe, and at ~5k parameters
+  it costs nothing. Don't extend the autocast over it.
+- **Evaluation crops are centred and deterministic**, not random —
+  `rng=None` in `sample_batch`. A random crop at eval time makes the val EER
+  jitter by more than the training signal. (This was got wrong first: the
+  first run crashed with `rng.integers` on a `None`, which is how the
+  distinction got made explicit rather than implied.)
+- **Speed perturbation is a resampler, and it is documented as one.** It is
+  augmentation, not dataset resampling — `rvq-audio-codec`'s "no resampler"
+  rule is about not resampling LJSpeech off its native 22,050 Hz, which this
+  does not do (LibriSpeech is used at its native 16 kHz). Don't apply it to
+  the val/unseen paths.
+- **`ffmpeg` is a hard dependency of the builder, and `pyarrow` is a hard
+  dependency of the pipeline.** FLAC's residual coding is Rice-coded and
+  bit-serial, so a pure-Python decoder over 57 GB is not slow, it is
+  impossible; the precedent for shelling out to a format tool is already
+  `pre-training/exec_1.bat` -> `poppler`. `pyarrow` reads the parquet
+  container, the same category as the stdlib `pickle` the CIFAR pipelines
+  parse. Don't hand-write either, and don't remove the ffmpeg check from
+  `uv_setup.bat`.
+- **The FLAC decode is batched through ffmpeg's concat demuxer and sliced by
+  FLAC STREAMINFO sample counts.** One process per utterance would be ~28,500
+  spawns. The slice is asserted against ffmpeg's byte count per batch, so a
+  mis-split fails loudly instead of silently shifting every offset after it.
+- **The builder verifies each split against its canonical LibriSpeech size**
+  (28,539 for train.clean.100, etc.) — the same guardrail as
+  `build_ljspeech_dataset.py`'s 13,100-wav check. Don't relax it.
+- **There is deliberately no pretrained speaker-verification score** — no
+  `pyannote` embedding, no VoxCeleb-trained model to compare EER against.
+  Same rule that keeps FID out of `flow-matching-mnist`, LPIPS out of the
+  3DGS branch and ViSQOL out of `rvq-audio-codec`.
+
+It is the sibling of `training/rvq-audio-codec` from the opposite direction:
+that one reconstructs a waveform and knows nothing about who is speaking,
+this one discards the waveform and keeps only identity. The natural join is
+**speaker-conditioned codec training**, which is what would make
+`rvq-audio-codec` multi-speaker. It is also the warm-up rung for a planned
+CTC-ASR pipeline: same corpus builder, same memmap contract, same log-mel
+front-end, same variable-length batching. Measured numbers in the pipeline
+README's "Verified runs".
+
+
 ## Datasets
 
 None of the fine-tuning pipelines ship data — `DATASET/`, `data/`, `runs/`,
@@ -762,6 +872,28 @@ Not executed this pass (no PDFs/poppler set up in this environment):
   at higher resolution** (CIFAR-10/STL-10 at 64×64, or latent-DiT on
   `cifar10-vqvae`'s codes), which is what turns the Sora-style stack into a
   production-shaped generator.
+- `training/librispeech-speaker-id` is a new pipeline with two verified runs
+  (see above and the pipeline README). The `--arch xvector` A/B is **done**,
+  and its result inverted the expectation — x-vector won the val EER that
+  selects the checkpoint and lost the held-out-speaker EER — so the highest
+  value next rung is not a model change at all: **select the best checkpoint
+  on held-out *speakers* rather than held-out utterances of seen speakers**,
+  which is what the reversal says the current criterion gets wrong. Close
+  behind it: a **fourth held-out utterance split** the trainer never touches
+  (the builder writes three splits; the closed-set number is optimistic
+  without a fourth). Then the ordinary knobs: the `--no-speed-perturb` A/B
+  (how much of the result is the augmentation), `--channels 512` (the
+  published ECAPA width, ~4x the compute), a `--crop-seconds` sweep (2 s is
+  the common choice, 3 s the other), and ECAPA's successors, which are the
+  same trainer with different blocks. The higher-value rung beyond the model
+  is the one this pipeline was built to unlock: the same corpus builder and
+  log-mel front-end are what a planned **CTC-ASR** pipeline needs, so its
+  real return is retiring that data risk — see the pipeline README's "Why
+  this pipeline belongs here". Beyond that, a **speaker-conditioned
+  `rvq-audio-codec`** (the embedding as a conditioning vector rather than a
+  classification target) is the direct fix for that codec's documented
+  single-speaker limitation, and is the first place this repo's two audio
+  pipelines would meet.
 - `fine-tuning/llava15-full-lora` (planned, not started): the first real VLM
   fine-tune in this repo — image+text pairs, vision encoder/projector
   actually in the training graph, unlike `vicuna-7b-lora`/`qwen25-3b-lora`.

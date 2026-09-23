@@ -7,6 +7,7 @@ Model Training, Pre-Training and Fine-Tuning workspace, scaling from a single RT
 ## Repository
 
 - [training](./training/)
+    - Train ECAPA-TDNN on [LibriSpeech_asr](https://huggingface.co/datasets/openslr/librispeech_asr) dataset
     - Train Class-conditional DiT on [CIFAR-100](https://cave.cs.toronto.edu/kriz/cifar.html) dataset
     - Train MAE (Masked Autoencoder) on [CIFAR-100](https://cave.cs.toronto.edu/kriz/cifar.html) dataset
     - Train RVQ Audio Codec on [LJSpeech-1.1](https://keithito.com/LJ-Speech-Dataset/) dataset
@@ -72,6 +73,12 @@ Current size <80Gb.
 ## Commands
 
 ```sh
+# --- training/librispeech-speaker-id: ECAPA-TDNN / x-vector speaker embeddings
+# speaker identification + open-set verification EER; first discriminative audio model
+uv run --directory training/librispeech-speaker-id python build_librispeech_dataset.py --data-dir "C:\path\to\librispeech_asr" --splits train.clean.100 --output-dir data
+uv run --directory training/librispeech-speaker-id python -u train_speaker.py --data-dir data --arch ecapa --num-epochs 30 --batch-size 128 --output-dir runs/speaker_ecapa
+uv run --directory training/librispeech-speaker-id python -u evaluate_speaker.py --data-dir data --checkpoint-path runs/speaker_ecapa/speaker_best.pt --output-dir runs/speaker_ecapa
+
 # --- training/dit-cifar100: Class-conditional DiT
 uv run --directory training/dit-cifar100 python build_cifar100_dataset.py --data-dir "C:\path\to\cifar-100-python" --output-dir data
 uv run --directory training/dit-cifar100 python train_dit.py --data-path data/cifar100.npz --patch-size 2 --dim 256 --depth 8 --heads 8 --num-epochs 60 --batch-size 256 --output-dir runs/dit_cifar100
