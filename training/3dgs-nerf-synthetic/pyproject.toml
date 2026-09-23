@@ -1,0 +1,33 @@
+[project]
+name = "3dgs-nerf-synthetic"
+version = "0.1.0"
+description = "3D Gaussian Splatting (Kerbl et al., SIGGRAPH 2023) written by hand - tile-based differentiable rasterizer, densification, hand-written PNG decoder - trained from scratch on the NeRF synthetic scenes"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26.0",
+  "torch==2.11.0",
+]
+# No nerfstudio / gsplat / diff-gaussian-rasterization / plyfile / Pillow /
+# torchvision, and no scipy/lpips/torchmetrics: the whole method is written
+# out here. The tile-based differentiable rasterizer, the covariance
+# projection, the spherical-harmonics view dependence, the SSIM and PSNR
+# metrics, the densification/pruning heuristic, AND the PNG *decoder* (stdlib
+# zlib + the five PNG unfilter modes) are all plain torch/numpy - torch is
+# used only for tensor ops, autograd, and GPU execution, the same role it
+# plays in training/flow-matching-mnist and training/dit-cifar100. The
+# shipped NeRF synthetic PNGs are decoded by hand in build_nerf_dataset.py
+# rather than with Pillow, and the PNGs this pipeline writes use the
+# hand-written zlib writer in png_utils.py.
+
+[tool.uv]
+package = false
+
+# Pin torch to the CUDA 12.8 build. Without this, `uv sync` resolves the
+# CPU-only wheel from PyPI and GPU training silently stops working.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
