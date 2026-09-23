@@ -206,7 +206,7 @@ folder independently deployable.
 ## Stage 4 — `training/`
 
 From-scratch / non-LoRA training of other models, as distinct from
-adapting an existing checkpoint (`fine-tuning/`). Twelve pipelines so far,
+adapting an existing checkpoint (`fine-tuning/`). Fifteen pipelines so far,
 each an independent `uv` project and each writing out by hand whatever the
 usual library would hide.
 
@@ -639,6 +639,222 @@ front-end, same variable-length batching. Measured numbers in the pipeline
 README's "Verified runs".
 
 
+[`training/mamba2-tinystories/`](training/mamba2-tinystories/README.md) is the
+repo's **first non-attention sequence model** — every earlier sequence model
+here is attention (ViT/MAE/DiT) or convolution (TextCNN/ECAPA), and this is the
+first recurrence. A **Mamba-2** selective state-space model in its SSD
+(state-space-duality) form, trained **from scratch** on
+[TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), with a
+**parameter- and token-matched causal transformer** as `--arch transformer`
+making the A/B a controlled comparison rather than two pipelines quoting
+numbers at each other.
+
+Hand-written like the rest of `training/`: the input-dependent discretisation
+(`dA = exp(dt*A)`, `dB = dt*B`), the chunked SSD scan, the causal depthwise
+conv, the SiLU-gated output projection (**no** RMSNorm on the gate — the
+paper's Mamba-2 block puts one there and this pipeline's does not, a documented
+departure, so the two are not interchangeable), the tied-embedding LM head and a
+**byte-level tokenizer** are all plain `torch.nn` — no `mamba-ssm`, no `causal-conv1d`, no
+`transformers`/`tokenizers`, no `DataLoader` (numpy-permutation batching). The
+corpus is a memmap (`data/tinystories_train.u16` + an index `.npz`), the
+`rvq-audio-codec` contract rather than an `.npz` of tokens: **1,943,728,852
+tokens = 3.887 GB** as uint16.
+
+Three things are deliberate. (1) **The tokenizer is the byte-level identity
+(vocab 256)**, so one token is one byte, `total_tokens` equals the memmap size
+exactly, and bits-per-token == bits-per-byte — which is what makes the A/B a
+clean comparison. (2) **The chunked scan is asserted against a naive
+per-timestep reference** (`--selftest`, run at startup): the naive form is an
+*oracle*, not a second implementation to maintain, and the assertion is the
+point. Measured fp32 forward relative error 3.8e-06 and fp64 6.6e-15;
+independently reproduced against a clean-room oracle that agrees with
+`mamba2_scan_reference` to exactly 0.0. That assertion earned its keep — it
+exposed a transposed causal mask and an A/B/C argument swap during
+development. (3) **The builder's count guardrail refused to build at first**,
+and that is the most interesting result here: the canonical TinyStories figures
+(2,119,718 / 21,989) are **separator** counts, not story counts. Train has
+2,119,719 spans, 230 of them empty, giving 2,119,489 stories; valid has 21,990
+spans, none empty. The naive `stories = separators + 1` assertion failed loudly
+rather than quietly dropping 230 entries, and the index now carries
+`train_separators`, `train_empty_spans`, `train_stories`, … so the accounting
+is auditable without rescanning 2 GB.
+
+Measured smoke A/B at 300 steps / 2.46 M tokens (**500,000 params vs 497,024**,
+matched to 0.6%): **mamba2 val 1.9208 vs transformer val 2.1656**, both far
+below the uniform-prediction level `ln(256) = 5.545`. (Those counts are
+`sum(p.numel() for p in model.parameters())`, and they are also what the
+checkpoint records as `num_params`. Summing `state_dict()` instead gives
+532,768 / 529,792 — exactly +32,768 = 256 x 128 — because the tied embedding /
+LM-head weight is stored under two keys. An earlier draft of this entry quoted
+the state_dict figure; use the deduplicated one.) That is a *smoke* A/B and
+the README says so — ~0.5 M params at that budget cannot separate two
+architecture families, which is exactly the lesson
+`librispeech-speaker-id`'s split-dependent reversal taught.
+
+**The documented config has since been run to completion on an idle RTX 3090**,
+both legs, 1,104 steps x 32,768 tokens = 36.2 M tokens (**1.91% of one pass**):
+mamba2 3,515,008 params, 379 s (0.343 s/step), best val loss **0.8004**
+(ppl 2.23, 1.1547 bits/byte); transformer 3,527,488 params (+0.355%), 235 s
+(0.213 s/step), val **1.0053** (ppl 2.73, 1.4503 bits/byte). The evaluator
+re-scores the checkpoints at **0.8197 vs 1.0002** — mamba2 ahead by 0.18 nats,
+with the transformer 1.6x faster per step — and the length-extrapolation table
+is the sharper result: past the trained L=512 the transformer's learned
+absolute positional embeddings (linearly interpolated) degrade to 1.63 nats at
+L=1024 and 2.49 at L=2048 while mamba2 stays at 0.91 / 0.85. The MQAR recall
+probe is **at chance for both** (≈0.002, chance 0.0020) and is reported that
+way. All of it remains **not a finding**: 1.91% of a pass cannot separate two
+architecture families, and the contended s/step figures the earlier draft
+extrapolated from (0.53–0.81 s/step) turned out 1.6–2.4x pessimistic against
+the idle measurement above.
+
+
+[`training/meanflow-cifar10/`](training/meanflow-cifar10/README.md) is the
+repo's **first 1-NFE generative model**: MeanFlow — average-velocity flow
+matching ([Geng, Deng, Bai, Kolter, He 2025](https://arxiv.org/abs/2505.13447))
+— trained **from scratch** on CIFAR-10. It is the direct successor of
+`flow-matching-mnist` and `dit-cifar100`: the same conditional-OT path, but
+regressing the *average* velocity `u(z,r,t)` over an interval instead of the
+instantaneous one, so a **single network evaluation** generates a sample where
+its two siblings need 20–50. Hand-written: the class-conditional DiT block
+stack, the two time embeddings (`t` and `r`), the adaLN conditioning, the
+stop-gradient target, the EMA and the sampler; the JVP is `torch.func.jvp`,
+i.e. torch's own forward-mode autodiff, not a library method. No
+`diffusers`/`torchcfm`/`torchdiffeq`.
+
+**This entry exists mostly to record one bug, because the bug is the
+interesting part.** The first version of the objective used the model's own
+output for the `v` in the target — `v = u_theta(z_t, t, t)` — which makes
+`u_theta == 0` an **exact global optimum**: if u=0 then v=0, the JVP=0, the
+target=0 and the loss=0. It is a self-consistent fixed point that is not the
+answer. Measured on a 2-D toy: that version diverges at lr 2e-3, and at lr 1e-4
+"converges" to a model whose sample MMD (0.0647) equals raw noise's (0.0666) —
+it learned nothing while the loss fell. The paper's Eq. 9–11 is explicit that
+the target's only ground-truth signal is the **conditional velocity
+`v_cond = x1 - x0`**, and with that the same toy trains and 1-NFE sampling works
+(MMD 0.0067, ~10x closer than noise). Two diagnostics are therefore kept as
+evidence rather than commentary: **at initialization the raw MSE must be O(1)**
+— 6.33 with `v_cond` against 6.3e-04 with the model's own output — and
+**forcing `r == t` must reduce exactly to plain Flow Matching**, measured
+identical to 1e-9 (both 3.19850540). The warning generalises beyond this
+pipeline: a wrong-but-smooth target still produces a falling loss, so "the loss
+went down" is not evidence that an objective is right. The same wrong `v` was
+left behind in `evaluate_meanflow.py`, where it made the reported "training
+objective" read **0.0000** — a self-referential zero that *any* model scores,
+including a random one, and which therefore reads as "solved". Corrected to
+`v_cond`, the same smoke checkpoint reports **1.2536**, exactly `||v_cond||^2`
+for CIFAR-10 in [-1,1]: with u ~ 0 the Jacobian ~ 0, the JVP term vanishes and
+the average-velocity MSE must equal the instantaneous one, so the two metrics
+agreeing exactly is the predicted signature rather than a coincidence.
+
+Judged the `flow-matching-mnist` way — the sample grid and the NFE sweep over
+SAME latents at each step count, plus the nearest-neighbour memorization check
+against a real-image control — with deliberately **no FID**. Smoke checkpoint
+(`--dim 64 --depth 2`, 176 steps = one full 45k-image epoch, 27.2 s on an idle
+3090 against 64.4 s while the sibling pipelines held the GPU): train
+average-velocity MSE 1.333 → 1.036, **test 1.0072** average-velocity / 0.7566
+instantaneous, and the non-degeneracy check passing on real data — the
+at-init raw MSE came out at 1.99090 against `||v_cond||^2` 1.99090, a ratio of
+exactly 1.0000, and `r == t` reduces to plain Flow Matching to 1e-9.
+
+Two findings from the end of that work are worth carrying forward. First, **the
+siblings' 1000x time-embedding scale is unusable here**: `flow-matching-mnist`
+and `dit-cifar100` both scale the sin/cos time argument by 1000, but MeanFlow's
+loss contains `(t-r) * d/dt u`, so that factor sits *inside* the objective and
+multiplies the very time-derivative being learned — measured after one epoch,
+scale 1000 diverges (1.32 → 35.09 while `|(t-r)*dudt|` grew 0.000 → 2.017 and
+`|v_cond|` held at 1.164), while 100/10/1 give 1.014/0.821/0.812. The default is
+now `--time-scale 100.0`, with the learning rate at 1e-4 rather than
+`dit-cifar100`'s 1e-3. Second, and more important for how this entry is read:
+**the 1-NFE claim is still unmeasured on CIFAR-10.** The smoke checkpoint's
+NFE=1 vs NFE=50 agreement is 0.038 RMS, but its samples have a pixel standard
+deviation of only 0.315 against ~1.0 for real CIFAR-10 — a near-constant field
+makes one step and fifty steps agree trivially, so the evaluator prints that
+control beside the agreement figure. The pipeline's first **real** run (the
+fast `--dim 128 --depth 4` config, 20 epochs / 7,040 steps in **1,258 s**:
+train average-velocity MSE 1.2476 → 0.6458, **test 0.6705** average-velocity /
+**0.2210** instantaneous, NN check 9.613 generated vs 9.080 real) does not change
+that: its NFE=1 samples still carry a pixel std of only **0.1746** against ~1.0,
+so its NFE=1 vs NFE=50 agreement of 0.15897 is not evidence either. 1-NFE holds
+on the 2-D toy (MMD² 0.0139 against a 0.0655 noise reference). Settling it on
+CIFAR-10 needs the `--dim 256 --depth 6` 60-epoch default, which is now measured
+at **~10.2 h** (0.867 s/step at batch 64; batch 256 does not fit the 24 GB card —
+24,259 MiB observed) and has **not** been run.
+
+
+[`training/3dgs-nerf-synthetic/`](training/3dgs-nerf-synthetic/README.md) is the
+repo's **first 3D / novel-view-synthesis pipeline**: **3D Gaussian Splatting**
+([Kerbl et al., SIGGRAPH 2023](https://arxiv.org/abs/2308.04079)) trained from
+scratch on the NeRF synthetic scenes, with a hand-written vanilla **NeRF**
+([Mildenhall et al. 2020](https://arxiv.org/abs/2003.08934), `train_nerf.py`)
+as the representation-vs-representation baseline — an explicit, rasterised
+scene against an implicit, ray-marched one. Hand-written like the rest of
+`training/`: the PNG **decoder** (stdlib zlib + the five filter types), the
+camera conversion, the tile-based differentiable rasterizer, SSIM, the
+densification/pruning and the plot renderers — no `nerfstudio`, `gsplat`,
+`diff-gaussian-rasterization`, `tiny-cuda-nn`, `plyfile`, `Pillow`,
+`torchvision`, no `DataLoader`.
+
+The data contract has more sharp edges than any earlier pipeline, and each one
+was verified rather than assumed:
+
+- **The shipped PNGs are 8-bit RGBA (colour type 6), not RGB**, and carry
+  straight alpha. Verified bit-exact (max diff 0) against an independent
+  decoder on 10 images across 5 scenes, exercising all five filter types.
+- **train, val and test are three different camera orbits that reuse the same
+  filenames** (`train/r_0`, `val/r_0`, `test/r_0`), so frames are keyed by
+  `(split, file_path)` and never by filename. Verified at the split boundaries:
+  frame *i* is bit-exactly frame *i*'s image and carries the correct
+  world-to-camera, so the keying is demonstrated rather than asserted.
+- **`test/` holds 600 PNGs while `transforms_test.json` lists 200** — the other
+  400 are depth and normal maps. Read the JSON; never glob the directory.
+- **The camera chain is pinned by two invariants**: the world origin projects to
+  the image centre (< 0.05 px over all 8 scenes × 3 splits), and a silhouette
+  carve of the alpha masks keeps a coherent object volume — the latter being
+  what catches a *roll* error, which no geometric invariant sees.
+- **The tile rasterizer is asserted against a brute-force composite** whenever
+  the top-K candidate bound is inactive, forward and gradients:
+  `--self-check` reports forward 0.000e+00 (bit-identical) and gradient
+  1.492e-13 in fp64. It was worth having: it caught a wrong tile-scatter
+  reshape that produced a factor-scale 0.5 error. The top-K bound and the
+  3-sigma bounding-box cull are deliberate approximations, and the unculled
+  difference is **reported, not asserted on** — inventing a pass/fail threshold
+  for an algorithm property would be the same mistake as adding a substitute
+  perceptual score.
+- **A pure-PyTorch rasterizer cannot run at 800×800**, so the default is
+  `--downscale 2` (400×400); the published 3DGS figures are at 800×800 and are
+  not comparable. There is deliberately **no LPIPS**, the rule this file
+  already stated for the 3DGS branch before it existed.
+
+The NeRF baseline reuses `SceneData`, `psnr` and `ssim` from `train_3dgs.py`,
+so both models are scored by identical code, and it is coarse sampling only —
+the paper's two-stage hierarchical sampler is not implemented, which is its
+biggest quality gap. Measured smoke run: 530,052 params, 300 steps in 0.5 min,
+loss 0.180 → 0.022, **val PSNR 16.04 dB**. That number is only meaningful
+against the trivial baselines, which were measured for the same reason the
+generative pipelines carry a nearest-neighbour control: a constant **white**
+image scores 9.27 dB and a constant per-pixel **train-mean** image 13.55 dB, so
+the NeRF beats the strongest deployable constant predictor by 2.5 dB after
+thirty seconds. The 3DGS leg reached **16.959 dB val at iteration 200** (5000 →
+5116 Gaussians, densification firing) before a densification-index crash
+interrupted that smoke run.
+
+**The first completed 3DGS run (2026-09-23, idle RTX 3090)** is `lego`, 5,000
+steps at `--downscale 4`: **48.6 ms/step, 242.9 s**, 5,544 Gaussians, best val
+PSNR **19.748 dB**, and held-out **test 19.449 dB / SSIM 0.7941** over all 200
+test frames with a train-vs-test gap of **−0.256 dB** (no overfitting). It also
+found a real bug: `reset_opacity()` clamped opacities **up** to `--min-opacity`
+(0.005) — the same constant the prune pass tests — instead of the reference's
+`min(opacity, 0.01)`, so every reset parked weak Gaussians exactly on the prune
+line and the next densify pass deleted them en masse (**2,628 of 2,992 = 87.8%**
+at the step-3,000 reset of a `--downscale 2` run, which was abandoned; the
+pre-fix 5,000-step run lost 1,023 of 5,830 at step 1,600). Fixed with a
+lowering reset at `--opacity-reset-value` (default 0.01) plus a `main()` guard
+refusing `--opacity-reset-value <= --min-opacity`; on the identical config the
+fix is worth **+0.67 dB test PSNR / +0.014 SSIM** (18.779 → 19.449). Still not
+the paper's budget: 5,000 steps at 200x200 is not 30,000 at 800x800, there is no
+`--downscale 1` run, and only `lego` has been trained.
+
+
 ## Datasets
 
 None of the fine-tuning pipelines ship data — `DATASET/`, `data/`, `runs/`,
@@ -646,6 +862,30 @@ None of the fine-tuning pipelines ship data — `DATASET/`, `data/`, `runs/`,
 `.gitignore`). Both `vicuna-7b-lora/` and `qwen25-3b-lora/` train on
 CNN/DailyMail. Example small, permissively-licensed public datasets are
 listed in the root `README.md`'s **Datasets** section.
+
+Two more drops were added to the local dataset folder for the newest work, both
+downloads rather than checked-in data:
+
+- **TinyStories** (`roneneldan/TinyStories`, both the V1 and the V2-GPT4 text
+  corpora) for `training/mamba2-tinystories`. The V1 train file is 1,924,281,556
+  bytes and the valid file 19,447,282; the canonical published counts are
+  **separator** counts (2,119,718 / 21,989), which is why the builder asserts
+  spans and empty spans rather than the raw marker count — see the
+  `mamba2-tinystories` section above.
+- **NeRF synthetic** (the Blender-rendered `nerf_synthetic` drop, all 8 scenes)
+  for `training/3dgs-nerf-synthetic`: 8 x (100 train / 100 val / 200 test)
+  800x800 RGBA PNGs plus depth and normal maps, built into a **5.72 GB uint8
+  memmap store** (`metadata.json` + `dataset_summary.txt`) rather than an
+  `.npz` — 3,200 x 800 x 800 x 3 is not something to hold in RAM. It ships no
+  COLMAP points, which is why the 3DGS leg uses the paper's random-init
+  fallback.
+- **PASCAL VOC 2007** (the official Oxford `VOCtrainval_06-Nov-2007.tar`,
+  `VOCtest_06-Nov-2007.tar` and `VOCdevkit_08-Jun-2007.tar`), downloaded and
+  count-verified — 9,963 `JPEGImages`, 9,963 `Annotations`, 632 segmentation
+  masks, and `ImageSets/Main/` train 2,501 / val 2,510 / trainval 5,011 /
+  test 4,952. **No pipeline uses it yet**; it is staged for a detection branch,
+  and `VOCtest_06-Nov-2007.tar` does include the test annotations, so a genuine
+  held-out mAP on the real test split is computable when that branch lands.
 
 `training/rvq-audio-codec` is the one pipeline whose prepared data is too
 large for the `.npz` contract the others share: LJSpeech is 3.80 GB of
@@ -779,6 +1019,35 @@ executions where noted, actually run, not assumed:
   ~0.17–0.19 loss floor is the irreducible conditional variance of the
   velocity target, not a defect. A 2-epoch smoke + a 1-epoch timing run
   preceded the real run.
+- `training/mamba2-tinystories` — new pipeline (Mamba-2 SSD on TinyStories, the
+  repo's first non-attention sequence model). `build_tinystories_dataset.py`
+  verified the canonical separator counts and wrote the memmapped corpus
+  (**1,943,728,852** uint16 tokens = 3.89 GB; 2,119,489 train / 21,990 valid
+  stories); the fp32 scan self-test passed at 4.349e-04 abs / 3.797e-06 relative
+  (fp64 6.576e-15). **Both legs of the documented config were run to
+  completion** on an idle RTX 3090: mamba2 (3,515,008 params) 1,104 steps in
+  **379 s**, best val loss **0.8004** (ppl 2.23, 1.1547 bits/byte); the matched
+  transformer (3,527,488 params, +0.355%) 1,104 steps in **235 s**, val
+  **1.0053** (ppl 2.73, 1.4503 bits/byte). `evaluate_mamba.py` re-scored them at
+  **0.8197 vs 1.0002** and showed the transformer's learned absolute positional
+  embeddings collapsing past its trained length (1.63 nats at L=1024, 2.49 at
+  L=2048, against mamba2's 0.91 / 0.85), while the MQAR recall probe stayed at
+  chance for **both** legs (≈0.002 against 0.0020). 36.2 M tokens is **1.91% of
+  one pass**, so none of it is a finding about the two architectures — see the
+  pipeline README's §3b.
+- `training/meanflow-cifar10` — new pipeline (MeanFlow, the repo's first
+  1-NFE generative model). `train_meanflow.py --dim 128 --depth 4 --num-epochs
+  20 --batch-size 128` (1,356,556 params) trained 7,040 steps in **1,258 s
+  (21.0 min)**; train average-velocity MSE 1.2476 → 0.6458, best val 0.6715 at
+  epoch 19. `evaluate_meanflow.py` scored **test 0.6705** average-velocity /
+  **0.2210** instantaneous on the held-out 10k and wrote `samples_grid.png`
+  (100 class-conditional 1-NFE samples), `nfe_sweep.png` (the same latents at
+  NFE 1/2/4/10/50) and `nearest_neighbours.png` (generated mean L2 9.613 vs
+  real test 9.080 — no memorization). **The 1-NFE claim is still unmeasured on
+  CIFAR-10**: the samples' pixel std is 0.1746 against ~1.0 for real CIFAR-10,
+  so the 0.15897 NFE=1-vs-50 agreement is not evidence. The documented 60-epoch
+  `--dim 256 --depth 6` default measures **~10.2 h** (0.867 s/step at batch 64;
+  batch 256 exceeds the 24 GB card) and was **not** run.
 Not executed this pass (no PDFs/poppler set up in this environment):
 
 - `pre-training/exec_1.bat` / `scripts/convert_pdf_to_png.ps1`

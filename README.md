@@ -13,8 +13,11 @@ Model Training, Pre-Training and Fine-Tuning workspace, scaling from a single RT
     - Train RVQ Audio Codec on [LJSpeech-1.1](https://keithito.com/LJ-Speech-Dataset/) dataset
     - Train ViT on [CIFAR-10](https://cave.cs.toronto.edu/kriz/cifar.html) dataset
     - Train UNet (Flow Matching) on [MNIST](www.kaggle.com/datasets/hojjatk/mnist-dataset) dataset
+    - Train MeanFlow on [CIFAR-10](https://cave.cs.toronto.edu/kriz/cifar.html) dataset
     - Train DCGAN on [Fashion-MNIST](https://www.kaggle.com/datasets/zalando-research/fashionmnist) dataset
+    - Train 3DGS on [NeRF Synthetic](https://github.com/bmild/nerf) dataset
     - Train TextCNN on [Large Movie Review](https://ai.stanford.edu/~amaas/data/sentiment/) dataset
+    - Train Mamba-2 on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset
     - Train VQ-VAE on [CIFAR-10](https://cave.cs.toronto.edu/kriz/cifar.html) dataset
     - Train VAE on [MNIST](www.kaggle.com/datasets/hojjatk/mnist-dataset) dataset
     - Train K-Means on [MNIST](www.kaggle.com/datasets/hojjatk/mnist-dataset) dataset
@@ -31,7 +34,7 @@ Model Training, Pre-Training and Fine-Tuning workspace, scaling from a single RT
 
 ## Datasets
 
-Current size <80Gb.
+Current size <90Gb.
 
 - [nvidia/OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2)
     - OpenMathInstruct-2 is a math instruction tuning dataset with 14M problem-solution pairs generated using the Llama3.1-405B-Instruct model. The training set problems of GSM8K and MATH are used for constructing the dataset
@@ -68,6 +71,12 @@ Current size <80Gb.
 
 - [Fashion-MNIST](https://www.kaggle.com/datasets/zalando-research/fashionmnist)
     - Fashion-MNIST is a dataset of Zalando's article images—consisting of a training set of 60,000 examples and a test set of 10,000 examples. Each example is a 28x28 grayscale image, associated with a label from 10 classes.
+
+- [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories)
+    - TinyStories is a synthetic corpus of short stories that use only vocabulary a 3-4 year old would understand, generated with GPT-3.5/GPT-4. v1 ships ~2.12M train and ~22k valid stories separated by `<|endoftext|>` (1.92 GB of text; 1.94G byte-level tokens), which is what `training/mamba2-tinystories` trains on.
+
+- [NeRF Synthetic](https://github.com/bmild/nerf)
+    - The Blender-rendered NeRF synthetic dataset: 8 scenes (chair, drums, ficus, hotdog, lego, materials, mic, ship) at 800x800, with 100 train / 100 val / 200 test camera views per scene plus depth and normal maps. `training/3dgs-nerf-synthetic` reads the 8-bit RGBA PNGs and composites their transparent background onto white.
 
 
 ## Commands
@@ -136,6 +145,25 @@ uv run --directory training/adult-income-logreg python evaluate_logreg.py --data
 uv run --directory training/imdb-sentiment-cnn python build_imdb_dataset.py --data-dir "C:\path\to\aclImdb_v1" --output-dir data
 uv run --directory training/imdb-sentiment-cnn python train_cnn.py --data-path data/imdb.npz --num-epochs 20 --batch-size 128 --output-dir runs/imdb_cnn
 uv run --directory training/imdb-sentiment-cnn python evaluate_cnn.py --data-path data/imdb.npz --checkpoint-path runs/imdb_cnn/cnn_best.pt --vocab-path data/vocab.txt --output-dir runs/imdb_cnn
+
+# --- training/meanflow-cifar10: MeanFlow (average-velocity flow matching, 1-NFE sampling) from scratch ---
+# class-conditional DiT backbone; --dim 128 --depth 4 is the verified run (the dim-256 60-epoch default is ~10 h, measured)
+uv run --directory training/meanflow-cifar10 python build_cifar10_dataset.py --data-dir "C:\path\to\cifar-10-python" --output-dir data
+uv run --directory training/meanflow-cifar10 python train_meanflow.py --data-path data/cifar10.npz --dim 128 --depth 4 --num-epochs 20 --batch-size 128 --output-dir runs/meanflow_cifar10_fast
+uv run --directory training/meanflow-cifar10 python evaluate_meanflow.py --data-path data/cifar10.npz --checkpoint-path runs/meanflow_cifar10_fast/meanflow_best.pt --nfe-sweep 1 2 4 10 50 --output-dir runs/meanflow_cifar10_fast
+
+# --- training/mamba2-tinystories: Mamba-2 selective SSM from scratch, parameter-matched transformer A/B ---
+# byte-level tokenizer (vocab 256); the corpus is a memmapped .u16 + index, not an npz
+uv run --directory training/mamba2-tinystories python build_tinystories_dataset.py --data-dir "C:\path\to\TinyStories" --version v1 --output-dir data
+uv run --directory training/mamba2-tinystories python train_mamba.py --data-dir data --arch mamba2 --dim 256 --depth 8 --seq-len 512 --batch-size 64 --num-epochs 8 --steps-per-epoch 138 --output-dir runs/mamba2_tinystories
+uv run --directory training/mamba2-tinystories python train_mamba.py --data-dir data --arch transformer --dim 256 --depth 8 --seq-len 512 --batch-size 64 --num-epochs 8 --steps-per-epoch 138 --output-dir runs/transformer_tinystories
+uv run --directory training/mamba2-tinystories python evaluate_mamba.py --data-dir data --checkpoint-path runs/mamba2_tinystories/mamba2_best.pt --ab-checkpoint-path runs/transformer_tinystories/transformer_best.pt --output-dir runs/mamba2_tinystories
+
+# --- training/3dgs-nerf-synthetic: 3D Gaussian Splatting from scratch, with a hand-written NeRF baseline ---
+# no COLMAP points in this dataset, so 3DGS uses the paper's random-init fallback
+uv run --directory training/3dgs-nerf-synthetic python build_nerf_dataset.py --data-dir "C:\path\to\nerf_synthetic" --output-dir data
+uv run --directory training/3dgs-nerf-synthetic python train_3dgs.py --data-dir data --scene lego --downscale 4 --iters 5000 --num-init-points 5000 --sh-degree 1 --sh-degree-every 500 --densify-from 100 --densify-until 3000 --densify-every 100 --opacity-reset-every 1500 --eval-every 500 --eval-cameras 8 --sample-every 1000 --log-every 500 --output-dir runs/3dgs_lego_ds4_5k_fixed
+uv run --directory training/3dgs-nerf-synthetic python evaluate_3dgs.py --data-dir data --scene lego --checkpoint-path runs/3dgs_lego_ds4_5k_fixed/3dgs_best.pt --output-dir runs/3dgs_lego_ds4_5k_fixed
 
 # --- pre-training: PDF corpus -> OCR/summary/layout/QA CSVs ---
 pre-training\exec_1.bat
