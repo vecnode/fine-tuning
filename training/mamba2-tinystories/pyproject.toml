@@ -1,0 +1,40 @@
+[project]
+name = "mamba2-tinystories"
+version = "0.1.0"
+description = "Mamba-2 (selective state space, SSD) written by hand - the selective scan, the chunked SSD form and the naive sequential reference it is asserted against, the tied-embedding LM head - trained from scratch on TinyStories, with a matched-parameter transformer A/B"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26.0",
+  "torch==2.11.0",
+]
+# No mamba-ssm / causal-conv1d / transformers / tokenizers / timm / torchvision /
+# datasets: the selective state-space layer is written out by hand as a plain
+# nn.Module - in_proj (x, z, B, C, dt), the causal depthwise conv1d, the
+# softplus/dt_bias parameterization, A = -exp(A_log) as a scalar per head, the
+# discretization, the chunked SSD (chunked state-space duality) scan AND the
+# naive per-timestep sequential scan it is numerically asserted against, the
+# gating, the tied-embedding LM head, the transformer A/B it is compared to,
+# the byte-level tokenizer, the sampling loop and the synthetic multi-query
+# associative-recall probe. torch supplies tensor ops, autograd, conv/linear
+# primitives and GPU execution - the same role it plays in training/vit-cifar10
+# and training/rvq-audio-codec - and nothing else. No DataLoader either: the
+# trainer does numpy-index batching over a memmapped token stream.
+#
+# The one dependency this pipeline deliberately does NOT take is the reference
+# mamba-ssm / causal-conv1d pair. Those ship prebuilt CUDA kernels (and, on
+# Windows, frequently do not build at all); more importantly they would hide
+# exactly the code this pipeline exists to make visible. The chunked scan here
+# is pure torch and stays correct-by-assertion against the naive scan.
+
+[tool.uv]
+package = false
+
+# Pin torch to the CUDA 12.8 build. Without this, `uv sync` resolves the
+# CPU-only wheel from PyPI and GPU training silently stops working.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
