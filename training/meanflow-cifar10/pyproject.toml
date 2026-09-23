@@ -1,0 +1,32 @@
+[project]
+name = "meanflow-cifar10"
+version = "0.1.0"
+description = "Custom MeanFlow (average-velocity flow matching, 1-NFE generation) with a hand-written class-conditional DiT, trained from scratch on CIFAR-10"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26.0",
+  "torch==2.11.0",
+]
+# No diffusers/torchcfm/torchdiffeq or any prebuilt flow-matching or
+# diffusion library: the patch embedding, the frozen 2D sincos positional
+# embedding, the adaLN-Zero transformer blocks, the hand-written multi-head
+# self-attention, the final unpatchify layer, the two time (t, r) embeddings,
+# the class embedding + classifier-free-guidance null token, the MeanFlow
+# average-velocity objective (its JVP is `torch.func.jvp`, i.e. torch's own
+# forward-mode autodiff, not a library method), the EMA, and the 1-to-N-step
+# sampler are all written out by hand - torch is used only for tensor ops,
+# autograd, and GPU execution, the same role it plays in
+# training/flow-matching-mnist and training/dit-cifar100.
+
+[tool.uv]
+package = false
+
+# Pin torch to the CUDA 12.8 build. Without this, `uv sync` resolves the
+# CPU-only wheel from PyPI and GPU training silently stops working.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
